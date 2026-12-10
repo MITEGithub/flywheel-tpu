@@ -7,6 +7,8 @@ tokens and differs only in shape.
   spiky     one sequence takes 32 / (batch + 31) of the total, the rest split
             the remainder evenly
   longtail  lengths fall off linearly, the longest batch times the shortest
+  pareto    Pareto(alpha=1.5) quantile midpoints, the last sequence longest
+            (the MLA calibration's held-out pattern)
 """
 
 from __future__ import annotations
@@ -24,6 +26,12 @@ def pattern_weights(pattern: str, batch: int) -> list[float]:
         return [32.0] + [1.0] * (batch - 1)
     elif pattern == "longtail":
         return [float(batch - index) for index in range(batch)]
+    elif pattern == "pareto":
+        alpha = 1.5
+        return [
+            (1.0 - (index + 0.5) / batch) ** (-1.0 / alpha)
+            for index in range(batch)
+        ]
     else:
         raise ValueError(f"unsupported pattern: {pattern}")
 

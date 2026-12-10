@@ -1961,6 +1961,42 @@ def kvcache_config_vmem_bytes(
     )
 
 
+def kvcache_smem_bytes(
+    block_kv: int,
+    items_per_step: int,
+    *,
+    batch: int,
+    capacity: int,
+    page_size: int | None,
+    append: bool,
+) -> int:
+    """SMEM bytes the decode kernel reserves at a paged config.
+
+    The schedule is one flat int32 array of DecodeScheduleLayout.size words.
+    A paged build also copies its block table, padded to whole blocks. The
+    scalar prefetches are cache_seqlens and cache_batch_idx (batch words
+    each), num_active_array and v_scale_array (one word each), and
+    NUM_PENDING_FIELDS pending words. Sinks, when a variant has them, are an
+    input ref rather than a reserved buffer.
+    """
+    is_packed = items_per_step > 1
+    layout = DecodeScheduleLayout(
+        max_items=round_up(batch * -(-capacity // block_kv), items_per_step),
+        items_per_step=items_per_step,
+        pages_per_item=(
+            block_kv // page_size
+            if is_packed and page_size is not None
+            else 0
+        ),
+        write_rows=batch if is_packed and append else 0,
+    )
+    words = layout.size + 2 * batch + 2 + NUM_PENDING_FIELDS
+    if page_size is not None:
+        pages_per_seq = -(-capacity // page_size)
+        words += batch * round_up(pages_per_seq, block_kv // page_size)
+    return 4 * words
+
+
 def validate_kvcache_config(
     config: KVCacheConfig,
     *,

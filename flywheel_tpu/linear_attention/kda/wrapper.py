@@ -26,6 +26,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tiling import round_up
 from flywheel_tpu.core.tpu import BF16_BYTES, BF16_TILE_ROWS, F32_BYTES
+from flywheel_tpu.linear_attention import kda_block_heuristic
 from flywheel_tpu.linear_attention.kda import (
     compute_conv1d,
     compute_kda,
@@ -1100,11 +1101,12 @@ def fused_conv1d_kda(
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
     decode_tile_size: int = 4,
-    # Note (david): 128 is the widest tile no slower than 64 at every measured
-    # v6e shape; wider tiles win 3-9% on long sequences but lose on short
-    # ones, whose tail tile runs its chunks without cross-chunk overlap.
-    mixed_tile_size: int = 128,
-    compute_chunk_size: int = 64,
+    # Note (david): None resolves through the kda_block_heuristic prefill
+    # model on TPU v6 bf16 (see flywheel_tpu/linear_attention/
+    # kda_block_heuristic.py); every other shape keeps 128 / 64, the widest
+    # tile no slower than 64 in the first v6e sweep.
+    mixed_tile_size: int | None = None,
+    compute_chunk_size: int | None = None,
     lower_bound: float | None = None,
     beta_is_activated: bool = False,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
@@ -1159,9 +1161,11 @@ def fused_conv1d_kda(
         compute_precision: Computation dtype.
         decode_tile_size: Sequences per tile for decode sequences.
         mixed_tile_size: Rows one prefill / mixed DMA tile moves; a multiple
-            of compute_chunk_size.
+            of compute_chunk_size. None selects the distilled per-shape
+            tile (or the 128 / 64 default outside its domain).
         compute_chunk_size: Tokens per chunked-KDA math step; a mixed tile
-            unrolls mixed_tile_size // compute_chunk_size of them.
+            unrolls mixed_tile_size // compute_chunk_size of them. None
+            selects the distilled per-shape chunk (or the 64 default).
         lower_bound: Optional finite negative bound; when set, the log decay
             is lower_bound * sigmoid(exp(a_log) * (g + dt_bias)) instead.
         beta_is_activated: Whether b already holds beta, skipping the sigmoid.
@@ -1246,8 +1250,8 @@ def fused_conv1d_kda_replay(
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
     decode_tile_size: int = 4,
-    mixed_tile_size: int = 128,
-    compute_chunk_size: int = 64,
+    mixed_tile_size: int | None = None,
+    compute_chunk_size: int | None = None,
     lower_bound: float | None = None,
     beta_is_activated: bool = False,
 ) -> tuple[tuple[jax.Array, jax.Array, jax.Array, jax.Array], jax.Array]:
@@ -1376,8 +1380,8 @@ def launch_fused_conv1d_kda(
     zero_initialize_out: bool,
     compute_precision: jnp.dtype,
     decode_tile_size: int,
-    mixed_tile_size: int,
-    compute_chunk_size: int,
+    mixed_tile_size: int | None,
+    compute_chunk_size: int | None,
     lower_bound: float | None,
     beta_is_activated: bool,
     replay_window: int,
@@ -1397,6 +1401,38 @@ def launch_fused_conv1d_kda(
         raise TypeError(f"g must be bfloat16, got {g.dtype}")
     if qkv.ndim != 2 or qkv.shape[0] == 0:
         raise ValueError("qkv must be a nonempty [tokens, dim] array")
+    # Note (david): the prefill tile and math chunk are chosen from static
+    # shapes only. An explicit caller wins; the heuristic declines outside
+    # its measured domain and outside plain prefill.
+    if num_spec_tokens or replay_window:
+        # Note (david): speculative-verify and replay builds keep the caller's
+        # knobs or the kernel defaults; the KDA sweep covers plain PER_SEQ
+        # prefill only.
+        mixed_tile_size = (
+            kda_block_heuristic.DEFAULT_TILE
+            if mixed_tile_size is None
+            else mixed_tile_size
+        )
+        compute_chunk_size = (
+            kda_block_heuristic.DEFAULT_CHUNK
+            if compute_chunk_size is None
+            else compute_chunk_size
+        )
+    else:
+        mixed_tile_size, compute_chunk_size = (
+            kda_block_heuristic.resolve_kda_block_sizes(
+                num_tokens=qkv.shape[0],
+                nseqs=state_indices.size,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                mixed_tile_size=mixed_tile_size,
+                compute_chunk_size=compute_chunk_size,
+                dtype=qkv.dtype.name,
+            )
+        )
     # Note (david): the chunked math and the conv halo work on whole bf16
     # sublane tiles.
     sublane_rows = BF16_TILE_ROWS

@@ -904,6 +904,10 @@ def flash_attn_varlen_func(
             head_dim_v=head_dim_v,
             varlen_max_seqlen_kv=max_seqlen_k_bucket,
             varlen_max_seqlen_q=max_seqlen_q_bucket,
+            # Note (zhixuan): only the packed total and sequence count are
+            # compile-time values. Unequal q and kv totals decline.
+            varlen_num_tokens=total_q if total_q == total_k else None,
+            varlen_nseqs=cu_seqlens_q.shape[0] - 1,
             token_major=bool(token_major),
             blocks_override=blocks_override,
         )

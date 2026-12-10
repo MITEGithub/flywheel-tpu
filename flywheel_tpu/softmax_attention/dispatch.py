@@ -52,6 +52,13 @@ from jax.typing import DTypeLike
 
 from flywheel_tpu.core.tiling import round_up
 from flywheel_tpu.core.tpu import BF16_TILE_ROWS, NUM_LANES
+from flywheel_tpu.softmax_attention import (
+    fwd_block_heuristic,
+    paged_block_heuristic,
+)
+from flywheel_tpu.softmax_attention.bwd_block_heuristic import (
+    choose_bwd_config,
+)
 from flywheel_tpu.softmax_attention.config import (
     FWD_BLOCKS,
     FWD_KV_COMPUTE_BLOCKS,
@@ -81,6 +88,10 @@ from flywheel_tpu.softmax_attention.kernels.fwd_varlen import (
     flash_attn_forward_varlen,
 )
 from flywheel_tpu.softmax_attention.kv_layout import MIN_BLOCK_KV
+from flywheel_tpu.softmax_attention.kvcache_decode_calibration import (
+    choose_contiguous_kvcache_config,
+    choose_packed_kvcache_config,
+)
 from flywheel_tpu.softmax_attention.schedule import (
     VarlenSchedule,
     dense_fwd_params,
@@ -580,56 +591,88 @@ def resolve_kvcache_config(
     query_tokens: int,
 ) -> KVCacheConfig:
     """The (block_kv, block_kv_compute, num_kv_stages, items_per_step) of one
-    KV-cache decode build: its tuned entry, else default_packed_config for a
-    merged-cache decode, else default_kvcache_config, validated against the
-    build.
+    KV-cache decode build: its calibrated heuristic for a measured chip and
+    cache dtype (packed for a merged paged cache, contiguous for a K/V pair),
+    else its tuned entry, else default_packed_config for a merged-cache
+    decode, else default_kvcache_config, validated against the build.
 
     The arguments are resolve_tuned_kvcache_config's, with the key's
     sliding_window (the left window bound) and return_lse read from variant;
     num_query_heads counts a folded window's query_tokens as query heads, as
     the kernel does. merged_cache is the kernel's one merged cache operand.
     """
-    # Note (david): only a merged-cache decode, one query token a row, takes
-    # the packed default. A window folds its tokens into the query rows, and
-    # the packed step's score tiles, which the VMEM model leaves out, grow
-    # with them: 46 MiB past the model at 64 tokens of a 3-head GQA.
-    if merged_cache and query_tokens == 1:
-        packed_default = default_packed_config(
+    # Note (david): only a one-query-token decode takes a calibrated
+    # heuristic. A window folds its tokens into the query rows, and the
+    # packed step's score tiles, which the VMEM model leaves out, grow with
+    # them: 46 MiB past the model at 64 tokens of a 3-head GQA. The
+    # calibrations measured the packed paged path and the contiguous pair
+    # path only, so a merged cache without pages keeps its analytic default.
+    calibrated_config = None
+    if merged_cache and query_tokens == 1 and page_size is not None:
+        calibrated_config = choose_packed_kvcache_config(
+            batch=batch,
+            page_size=page_size,
+            capacity=capacity,
+            num_query_heads=num_query_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            append=append,
+            device_name=get_device_name(),
+        )
+    elif not merged_cache and query_tokens == 1 and page_size is None:
+        calibrated_config = choose_contiguous_kvcache_config(
+            batch=batch,
+            page_size=page_size,
+            capacity=capacity,
+            num_query_heads=num_query_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            append=append,
+            device_name=get_device_name(),
+            sliding_window=variant.window[0],
+        )
+    if calibrated_config is not None:
+        config = calibrated_config
+    else:
+        if merged_cache and query_tokens == 1:
+            packed_default = default_packed_config(
+                num_query_heads=num_query_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                capacity=capacity,
+                kv_itemsize=jnp.dtype(dtype).itemsize,
+                batch=batch,
+                page_size=page_size,
+                device_name=get_device_name(),
+            )
+        else:
+            packed_default = None
+        tuned_config = resolve_tuned_kvcache_config(
+            page_size=page_size,
+            has_packed_default=packed_default is not None,
+            dtype=dtype,
             num_query_heads=num_query_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             capacity=capacity,
-            kv_itemsize=jnp.dtype(dtype).itemsize,
             batch=batch,
-            page_size=page_size,
-            device_name=get_device_name(),
+            append=append,
+            sliding_window=variant.window[0],
+            return_lse=variant.return_lse,
         )
-    else:
-        packed_default = None
-    tuned_config = resolve_tuned_kvcache_config(
-        page_size=page_size,
-        has_packed_default=packed_default is not None,
-        dtype=dtype,
-        num_query_heads=num_query_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        capacity=capacity,
-        batch=batch,
-        append=append,
-        sliding_window=variant.window[0],
-        return_lse=variant.return_lse,
-    )
-    if tuned_config is not None:
-        config = tuned_config
-    elif packed_default is not None:
-        config = packed_default
-    else:
-        config = default_kvcache_config(
-            capacity=capacity,
-            page_size=page_size,
-            head_dim=head_dim,
-            num_kv_heads=num_kv_heads,
-        )
+        if tuned_config is not None:
+            config = tuned_config
+        elif packed_default is not None:
+            config = packed_default
+        else:
+            config = default_kvcache_config(
+                capacity=capacity,
+                page_size=page_size,
+                head_dim=head_dim,
+                num_kv_heads=num_kv_heads,
+            )
     return validate_kvcache_config(
         config,
         num_query_heads=num_query_heads,
@@ -689,6 +732,28 @@ def resolve_bwd_config(
             return_lse=False,
         )
     if tuned_config is None:
+        # Note (david): the exact table wins; on a miss the distilled
+        # heuristic covers the reduced seq-dependent lattice, and only shapes
+        # outside its domain take the analytic blocks. The heuristic is
+        # head-major, MHA and zero-offset only, like the bwd table itself.
+        heuristic_config = (
+            choose_bwd_config(
+                num_heads=num_heads,
+                q_seq_len=q_seq_len,
+                kv_seq_len=kv_seq_len,
+                head_dim=head_dim_qk,
+                head_dim_v=head_dim_v,
+                causal=causal,
+                causal_offset=causal_offset,
+                token_major=token_major,
+                device_name=get_device_name(),
+                dtype=jnp.dtype(q.dtype).name,
+            )
+            if variant.matches_tuned_table and not is_gqa
+            else None
+        )
+        if heuristic_config is not None:
+            return heuristic_config
         block_q = default_bwd_block(q_seq_len)
         block_kv = default_bwd_block(kv_seq_len)
         block_sizes = BlockSizes(
@@ -1127,6 +1192,8 @@ def get_kernel(
     head_dim_v: int,
     varlen_max_seqlen_kv: int | None = None,
     varlen_max_seqlen_q: int | None = None,
+    varlen_num_tokens: int | None = None,
+    varlen_nseqs: int | None = None,
     token_major: bool = False,
     kernel_batch: int | None = None,
     blocks_override: tuple[int, int, int, int] | None = None,
@@ -1185,7 +1252,67 @@ def get_kernel(
         )
     else:
         transposed_pv = False
+        # Note (zhixuan): the calibrated costs cover only the measured domain,
+        # so every other shape keeps the analytic sizes.
+        heuristic = None
         if blocks_override is None:
+            # Note (zhixuan): ragged batches use a separate cost model.
+            # Unequal q and kv totals are not packed self-attention and stay
+            # on the analytic default.
+            if (
+                is_varlen
+                and varlen_num_tokens is not None
+                and varlen_nseqs is not None
+                and seqlen_q == seqlen_kv
+            ):
+                heuristic = fwd_block_heuristic.choose_fwd_varlen_block_config(
+                    num_tokens=varlen_num_tokens,
+                    nseqs=varlen_nseqs,
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    causal=variant.causal,
+                    max_seqlen=max(
+                        varlen_max_seqlen_kv or 0, varlen_max_seqlen_q or 0
+                    ),
+                    padded_total=seqlen_q,
+                    chip=get_device_variant_name(),
+                    dtype="bfloat16",
+                )
+            else:
+                heuristic = fwd_block_heuristic.choose_fwd_block_config(
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    seqlen_q=seqlen_q,
+                    seqlen_kv=seqlen_kv,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    causal=variant.causal,
+                    token_major=token_major,
+                    kernel_batch=kernel_batch,
+                    heads_outer_batch=heads_outer_batch,
+                    return_lse=variant.return_lse,
+                    varlen_max_seqlen_kv=varlen_max_seqlen_kv,
+                    window_size=variant.window_size,
+                    causal_offset=variant.causal_offset,
+                    softcap=variant.softcap,
+                    has_sinks=variant.has_sinks,
+                    chip=get_device_variant_name(),
+                    dtype="bfloat16",
+                )
+        if heuristic is not None:
+            block_sizes = BlockSizes(
+                block_q=heuristic.block_q,
+                block_kv=heuristic.block_kv,
+                block_kv_compute=heuristic.block_kv_compute,
+                block_q_compute=heuristic.block_q_compute,
+                num_stages=heuristic.num_stages,
+                qkv_layout=QKVLayout[heuristic.qkv_layout.upper()],
+            )
+            head_fold = heuristic.head_fold
+            transposed_pv = heuristic.transposed_pv
+        elif blocks_override is None:
             block_sizes = default_block_sizes(
                 seqlen_q,
                 seqlen_kv,
@@ -1403,6 +1530,30 @@ def resolve_paged_block_sizes(
     # Note (david): the bounds key the tile cache, so power-of-two buckets keep
     # a wobbling longest sequence on one build. The caps hold because no q
     # block passes the 128-padded buffer and no sequence outgrows its table row.
+    if block_sizes is None:
+        # Note (david): the calibrated heuristic prices the tiles of every
+        # legal build from compile-time constants only and returns None until
+        # a calibration is installed or when the shape is off-domain; the
+        # analytic rule above stays the fallback.
+        chosen = paged_block_heuristic.choose_paged_block_sizes(
+            total_q=total_q,
+            nseqs=jnp.shape(block_table)[0],
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_size=page_size,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            has_window=variant.window[0] is not None,
+            causal=variant.causal,
+            return_lse=variant.return_lse,
+            rotary_dtype=None if rotary_dtype is None else str(rotary_dtype),
+            kv_dtype=str(kv_cache.dtype),
+            capacity=capacity,
+            device_name=get_device_name(),
+        )
+        if chosen is not None:
+            return chosen
     return resolve_paged_tiles(
         max_seqlen_q_bucket=min(
             next_pow2(max_seqlen_q), round_up(total_q, NUM_LANES)
